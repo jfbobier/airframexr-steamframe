@@ -1,0 +1,16 @@
+[package]
+name = "alvr_client_steamframe"
+version = "0.1.0"   # AirFrameXR Steam Frame client version. The ALVR protocol version the streamer checks is alvr_common's, still 20.14.1
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+
+# Native Linux arm64 program for the Steam Frame: the same client as the Quest APK
+# (alvr_client_openxr), started as a process instead of an Android activity.
+[[bin]]
+name = "airframexr-steamframe"
+path = "src/main.rs"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+alvr_client_openxr = { path = "../client_openxr" }

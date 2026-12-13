@@ -7,7 +7,7 @@ authors.workspace = true
 license.workspace = true
 
 [lib]
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]   # cdylib: the Quest APK; rlib: the Steam Frame binary (alvr/client_steamframe)
 
 [dependencies]
 alvr_common.workspace = true

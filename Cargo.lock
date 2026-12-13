@@ -261,6 +261,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "alvr_client_steamframe"
+version = "0.1.0"
+dependencies = [
+ "alvr_client_openxr",
+]
+
+[[package]]
 name = "alvr_common"
 version = "20.14.1"
 dependencies = [

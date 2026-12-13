@@ -26,6 +26,11 @@ windows = { version = "0.60", features = [
     "Win32_UI_Shell_PropertiesSystem",
 ] }
 
+# PipeWire is the streamer's (server_core) virtual audio device on Linux. The Steam Frame client
+# plays and records through cpal (ALSA, routed to PipeWire by SteamOS) and leaves it out.
+[features]
+pipewire = ["dep:pipewire", "dep:libspa-sys"]
+
 [target.'cfg(target_os = "linux")'.dependencies]
-pipewire = { version = "0.8.0", features = ["v0_3_49"] }
-libspa-sys = "0.8.0"
+pipewire = { version = "0.8.0", features = ["v0_3_49"], optional = true }
+libspa-sys = { version = "0.8.0", optional = true }
