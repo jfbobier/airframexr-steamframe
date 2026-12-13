@@ -161,6 +161,15 @@ pub fn entry_point() {
     // runtime on the Steam Frame was reported without it (the stock client panicked there).
     exts.khr_convert_timespec_time = available_extensions.khr_convert_timespec_time;
     exts.khr_vulkan_enable2 = true;
+    // Steam Frame controllers (d-pad, View, bumpers), not known to this openxrs version by name
+    if available_extensions
+        .other
+        .iter()
+        .any(|e| e == interaction::FRAME_CONTROLLER_EXTENSION)
+    {
+        exts.other
+            .push(interaction::FRAME_CONTROLLER_EXTENSION.to_owned());
+    }
 
     let available_layers = xr_entry.enumerate_layers().unwrap();
     alvr_common::info!("OpenXR available layers: {available_layers:#?}");
@@ -264,6 +273,9 @@ pub fn entry_point() {
         let interaction_context = Arc::new(RwLock::new(InteractionContext::new(
             xr_session.clone(),
             platform,
+            exts.other
+                .iter()
+                .any(|e| e == interaction::FRAME_CONTROLLER_EXTENSION),
         )));
 
         let mut lobby = Lobby::new(
@@ -337,8 +349,23 @@ pub fn entry_point() {
                             event.sub_domain(),
                         );
                     }
-                    xr::Event::InteractionProfileChanged(_)
-                    | xr::Event::PassthroughStateChangedFB(_) => {
+                    // Which controller profile the runtime picked (Touch or the Steam Frame's)
+                    xr::Event::InteractionProfileChanged(_) => {
+                        for hand in ["/user/hand/left", "/user/hand/right"] {
+                            let profile = xr_instance
+                                .string_to_path(hand)
+                                .and_then(|path| xr_session.current_interaction_profile(path))
+                                .and_then(|profile| {
+                                    if profile == xr::Path::NULL {
+                                        Ok("none".to_owned())
+                                    } else {
+                                        xr_instance.path_to_string(profile)
+                                    }
+                                });
+                            info!("Interaction profile {hand}: {profile:?}");
+                        }
+                    }
+                    xr::Event::PassthroughStateChangedFB(_) => {
                         // todo
                     }
                     _ => (),

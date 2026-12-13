@@ -37,6 +37,7 @@ The same client as [AirFrameXR for Meta Quest](https://github.com/jfbobier/airfr
 | Builds for the Frame (aarch64 Linux) and still for the Quest (Android) | done, compile checked |
 | Starts, logs, looks for SteamVR's OpenXR loader | checked under QEMU on a PC (no runtime there, so it stops at that step) |
 | OpenXR session on SteamVR, the welcome panel, controllers | not tried |
+| Steam Frame controller profile: Touch inputs from the Frame's buttons, plus the d-pad, View and bumpers sent to the streamer (the streamer does not use those three yet) | built, not tried |
 | Hardware decoding (V4L2) and the GPU import of its pictures | not tried |
 | Sound and microphone (ALSA, through SteamOS's PipeWire) | not tried |
 

@@ -9,6 +9,48 @@ use std::{collections::HashMap, time::Duration};
 
 const IPD_CHANGE_EPS: f32 = 0.001;
 
+/// Steam Frame controllers: a gamepad split in two. A/B/X/Y and Menu are on the right controller,
+/// the d-pad and View on the left, a bumper on each (partner.steamgames.com, steamframe/input).
+pub const FRAME_CONTROLLER_EXTENSION: &str = "XR_VALVE_frame_controller_interaction";
+const FRAME_CONTROLLER_PROFILE_PATH: &str = "/interaction_profiles/valve/frame_controller_valve";
+
+/// Inputs beyond the Touch layout, sent under the ID of their own path (`hash_string(path)`). They
+/// are generic on purpose: any controller with a d-pad, a View button or bumpers can send them. A
+/// streamer that does not know them logs "Received button not mapped" and drops them (ALVR
+/// 20.14.1); the AirFrameXR streamer's side is planned in its docs/PLAN_CONTROLLER_DPAD.md.
+pub const EXTRA_BUTTON_PATHS: [&str; 7] = [
+    "/user/hand/left/input/dpad_up/click",
+    "/user/hand/left/input/dpad_down/click",
+    "/user/hand/left/input/dpad_left/click",
+    "/user/hand/left/input/dpad_right/click",
+    "/user/hand/left/input/view/click",
+    "/user/hand/left/input/bumper/click",
+    "/user/hand/right/input/bumper/click",
+];
+
+/// Where the Steam Frame controller has each Touch input of the stream. X, Y and Menu are on the
+/// right controller: they keep their Touch meaning (left X/Y, left Menu), so games bound to Touch
+/// get all four face buttons and the pause button. The thumbrest has no Frame counterpart and the
+/// system button stays the runtime's.
+fn frame_source_path(touch_path: &str) -> Option<&str> {
+    match touch_path {
+        "/user/hand/left/input/x/click" => Some("/user/hand/right/input/x/click"),
+        "/user/hand/left/input/x/touch" => Some("/user/hand/right/input/x/touch"),
+        "/user/hand/left/input/y/click" => Some("/user/hand/right/input/y/click"),
+        "/user/hand/left/input/y/touch" => Some("/user/hand/right/input/y/touch"),
+        "/user/hand/left/input/menu/click" => Some("/user/hand/right/input/menu/click"),
+        path if path.ends_with("/thumbrest/touch") || path.ends_with("/system/click") => None,
+        path => Some(path),
+    }
+}
+
+fn action_names(path: &str) -> (String, String) {
+    let name = path[1..].replace('/', "_");
+    let display_name = format!("{}{}", name[0..1].to_uppercase(), name[1..].replace('_', " "));
+
+    (name, display_name)
+}
+
 // Most OpenXR runtime, including Meta's one, do not follow perfectly the specification regarding
 // controller pose. The Z axis should point down through the center of the controller grip, the X
 // axis should go out perpendicular from the palm, and the position should be aligned roughtly with
@@ -66,9 +108,11 @@ pub struct InteractionContext {
 }
 
 impl InteractionContext {
+    /// `frame_controllers`: XR_VALVE_frame_controller_interaction is enabled (Steam Frame).
     pub fn new(
         xr_session: xr::Session<xr::Vulkan>,
         platform: Platform,
+        frame_controllers: bool,
     ) -> Self {
         let xr_instance = xr_session.instance();
 
@@ -95,12 +139,7 @@ impl InteractionContext {
         {
             let info = BUTTON_INFO.get(button_id).unwrap();
 
-            let name = info.path[1..].replace('/', "_");
-            let display_name = format!(
-                "{}{}",
-                name[0..1].to_uppercase(),
-                name[1..].replace('_', " ")
-            );
+            let (name, display_name) = action_names(info.path);
 
             let action = match info.button_type {
                 ButtonType::Binary => ButtonAction::Binary(
@@ -133,6 +172,16 @@ impl InteractionContext {
         let right_vibration_action = action_set
             .create_action("right_hand_vibration", "Right hand vibration", &[])
             .unwrap();
+
+        // Steam Frame: the extra inputs only exist in its profile
+        let mut extra_actions = HashMap::new();
+        if frame_controllers {
+            for path in EXTRA_BUTTON_PATHS {
+                let (name, display_name) = action_names(path);
+                let action = action_set.create_action(&name, &display_name, &[]).unwrap();
+                extra_actions.insert(alvr_common::hash_string(path), (path, action));
+            }
+        }
 
         // Create action bindings:
 
@@ -181,6 +230,56 @@ impl InteractionContext {
                 &bindings,
             )
             .unwrap();
+
+        // Steam Frame: the same actions on the Frame's own inputs, plus the extra ones. The Touch
+        // bindings above stay: the runtime picks the profile, and a refused Frame suggestion only
+        // costs the extra inputs.
+        if frame_controllers {
+            let mut frame_bindings = vec![];
+            for (id, action) in &button_actions {
+                let Some(path) = frame_source_path(BUTTON_INFO.get(id).unwrap().path) else {
+                    continue;
+                };
+                match action {
+                    ButtonAction::Binary(action) => frame_bindings.push(binding(action, path)),
+                    ButtonAction::Scalar(action) => frame_bindings.push(binding(action, path)),
+                }
+            }
+            for (path, action) in extra_actions.values() {
+                frame_bindings.push(binding(action, path));
+            }
+            for side in ["left", "right"] {
+                let (grip, aim, haptic) = if side == "left" {
+                    (&left_grip_action, &left_aim_action, &left_vibration_action)
+                } else {
+                    (&right_grip_action, &right_aim_action, &right_vibration_action)
+                };
+                frame_bindings.push(binding(grip, &format!("/user/hand/{side}/input/grip/pose")));
+                frame_bindings.push(binding(aim, &format!("/user/hand/{side}/input/aim/pose")));
+                frame_bindings.push(binding(haptic, &format!("/user/hand/{side}/output/haptic")));
+            }
+
+            match xr_instance.suggest_interaction_profile_bindings(
+                xr_instance
+                    .string_to_path(FRAME_CONTROLLER_PROFILE_PATH)
+                    .unwrap(),
+                &frame_bindings,
+            ) {
+                Ok(()) => info!(
+                    "Steam Frame controller bindings suggested ({} inputs)",
+                    frame_bindings.len()
+                ),
+                Err(e) => warn!(
+                    "Steam Frame controller bindings refused ({e}): Touch emulation only, no d-pad, \
+                     View or bumpers"
+                ),
+            }
+        }
+        drop(bindings);
+
+        for (id, (_, action)) in extra_actions {
+            button_actions.insert(id, ButtonAction::Binary(action));
+        }
 
         xr_session.attach_action_sets(&[&action_set]).unwrap();
 

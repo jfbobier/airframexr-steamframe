@@ -30,7 +30,9 @@ under emulation on a PC; nothing past that has been tried. Your report decides w
 
 - Did the AirFrameXR welcome panel appear in the headset?
 - Did the stream start? Is the picture right: both eyes, normal colours, no green or garbled areas?
-- Do the controllers work, and do they look where your hands are?
+- Do the controllers work, and do they look where your hands are? X and Y (right controller) act as the
+  Touch controller's X and Y, and Menu as its menu button, so games made for Quest controllers get them.
+  The d-pad, View and the bumpers are sent to the PC but the streamer does not use them yet.
 - Sound from the PC, and your microphone on the PC?
 
 Open an issue at <https://github.com/jfbobier/airframexr-steamframe/issues>, one per test session, and attach these files, even
@@ -51,6 +53,7 @@ These are the open questions; the client writes the answers to its log by itself
 | Whether the GPU accepts the decoder's buffers | errors starting with `vkCreateImage (dmabuf` or `vkAllocateMemory (dmabuf import)` |
 | The display rate SteamVR runs | `Display refresh rates listed ... running at ...` |
 | Where SteamVR's OpenXR loader is | `OpenXR loader: ...` |
+| Whether the Frame's own controller profile is used | `Steam Frame controller bindings suggested` or `... refused`, then `Interaction profile /user/hand/left: ...` |
 
 If the client cannot find SteamVR's OpenXR loader, set its path in `AIRFRAMEXR_OPENXR_LOADER`; if the
 decoder is not `/dev/video-dec0`, set `AIRFRAMEXR_V4L2_DECODER`.
