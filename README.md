@@ -5,121 +5,80 @@
   </picture>
 </p>
 
-# AirFrameXR for Meta Quest
+# AirFrameXR for Steam Frame
 
-**The Quest client built for [AirFrameXR](https://github.com/jfbobier/AirFrameXR): wireless PC VR for NVIDIA cards, tuned end to
-end for performance.** One stream format, one streamer, nothing else to configure around.
+**The Steam Frame client for [AirFrameXR](https://github.com/jfbobier/AirFrameXR): wireless PC VR for NVIDIA cards, without
+SteamVR on the PC.**
 
-**Version 1.5.1 · Vulkan renderer · Quest 3 tested.** Quest Pro and Quest 2 are intended targets but have not been run (see
-[What was tested](#what-was-tested)).
+**Version 0.1.0 · alpha · never run on a Steam Frame.** The client is built for the headset and its start was checked under
+emulation on a PC. Nothing past that has been tried: no headset, no stream, no picture. Testers with a Frame are what this needs
+now: see [`steam_frame/TESTING.md`](steam_frame/TESTING.md).
 
-<p align="center">
-  <img src="QUEST_UI_panel_preview.png" alt="The AirFrameXR welcome panel in the headset: brand, connection status, last session and the floor-height control" width="420"><br>
-  <sub>The welcome panel, as the code draws it (a PC render of the real rasteriser, not a headset screenshot).</sub>
-</p>
+## What it is
 
-## Why this client
+The same client as [AirFrameXR for Meta Quest](https://github.com/jfbobier/airframexr-metaquest) (one code base, see
+[`README-QUEST.md`](README-QUEST.md)), built as a native program for the Frame's SteamOS:
 
-The AirFrameXR streamer does the heavy work on the PC: frame generation, foveated encoding, NVENC HEVC 10-bit. The headset has one
-job, which is to show that stream with as little delay and as little work as possible. The stock ALVR client is built to talk to
-many streamers and many headsets. This one is built for exactly one pairing, and drops everything else:
+- **Native Linux arm64, on SteamVR's OpenXR runtime on the headset.** Not an Android APK: Valve's Android layer on the Frame
+  (Lepton) has software video decoders only, too slow for the stream. The program loads SteamVR's own OpenXR loader and renders
+  with Vulkan, as the Quest client does.
+- **Hardware HEVC decoding through V4L2.** The Frame's video decoder (Qualcomm Iris, `/dev/video-dec0`) is driven directly. Its
+  pictures are asked for as plain NV12 (8-bit) or P010 (10-bit) and handed to the GPU as dmabufs, without a CPU copy.
+- **The Quest renderer, with one new step.** The decoded picture's two planes are imported into Vulkan with their exact layout and
+  converted to RGB in a small shader (BT.709, the range the stream declares). Everything after that, the reprojection and the
+  foveated-encoding decoding, is the Quest client's code.
+- **Built for SteamOS of any age.** Cross-compiled against Valve's Steam Runtime 3 arm64 SDK: the program needs glibc 2.30 and
+  ALSA, nothing else.
 
-- **Renderer rewritten in Vulkan.** The OpenGL ES / EGL renderer is gone. The OpenXR session uses `XR_KHR_vulkan_enable2`: the Quest
-  runtime picks the device, and the decoder's `AHardwareBuffer` frames are imported straight into Vulkan images with an immutable
-  YCbCr sampler, in place of the old EGL image path. The old client was the reference, ported function by function; the deviations
-  are in [`QUEST_VULKAN_PORT.md`](QUEST_VULKAN_PORT.md). On a Quest 3 it is reactive (the author's report).
-- **Modern Meta platform.** OpenXR with the current Meta extensions, Android 14 target (SDK 34) and the current Horizon OS manifest
-  (no hand, eye, face or body tracking permissions or features: only head and controllers are used). Quest only: the Pico, YVR, Lynx, HTC and ByteDance
-  code, loaders and workarounds were removed, about 1,500 lines. The APK is **3.5 MB** (it was 26.6 MB).
-- **Colour from what the stream declares.** The AirFrameXR chain is HEVC Main10, BT.709, full range, SDR. The Quest's driver
-  suggests *narrow* range for that stream, so the YCbCr conversion is created as BT.709 full range and the old shader remap is gone.
-- **Aligned with AirFrameXR's field-of-view handling.** The streamer can tell the game a smaller field of view than the headset
-  shows and can encode foveated, so the game renders and the encoder spends bits only where you look. The client reports the real
-  per-eye field of view of the Quest and renders the stream with the field of view the streamer declares, so the picture stays
-  geometrically correct under those settings. The restriction itself is decided by the streamer (see its README); this client has no
-  field-of-view logic of its own yet.
-- **Controllers only.** Hand pinch was tried and removed in 1.0 because it was not reliable (same decision as on the AirFrameXR
-  Vision Pro client), and in 1.3.10 all hand, eye, face and body tracking code and permissions were removed: AirFrameXR's foveation
-  encodes the centre of the picture and does not use gaze. Controllers drive the panel, the games and the desktop mirror.
-- **Chroma-key fix.** The HSV key tested the wrong mode number in the shader (the bug is also in stock ALVR 20.14.1).
+## Status
 
-Performance is the design goal, not a published result: there is no benchmark of this client against the old OpenGL one yet, and the
-claims above about how it works are not claims about how many milliseconds it saves.
+| Part | State |
+| --- | --- |
+| Builds for the Frame (aarch64 Linux) and still for the Quest (Android) | done, compile checked |
+| Starts, logs, looks for SteamVR's OpenXR loader | checked under QEMU on a PC (no runtime there, so it stops at that step) |
+| OpenXR session on SteamVR, the welcome panel, controllers | not tried |
+| Hardware decoding (V4L2) and the GPU import of its pictures | not tried |
+| Sound and microphone (ALSA, through SteamOS's PipeWire) | not tried |
 
-## The welcome panel
+The open questions, and the log lines that answer them, are listed in [`steam_frame/TESTING.md`](steam_frame/TESTING.md).
 
-Between streams the headset shows the AirFrameXR panel instead of the stock text HUD ([`QUEST_UI.md`](QUEST_UI.md)):
+## Install
 
-- The AirFrameXR mark and name (no version number: every client works with every streamer of the 1.x line).
-- The connection status, with the pairing step in AirFrameXR's words: *On the PC, click Find headset... and pick this headset*.
-- **Last session**: the per-eye resolution and refresh rate of the previous stream, e.g. `3648 × 3200 @ 90 Hz`, stored on the headset.
-- **Bandwidth received** (average of the last stream) and the **Wi-Fi** band, signal and link speed.
-- **Floor height** (a compact block): the headset's own height above the floor (live), an offset of -50 to +50 cm in 1 cm steps (**-**, **+**,
-  **Reset**, hold to repeat), and the height the game will see. The offset is saved on the headset and applied when the stream
-  starts, by lowering the stream's stage space.
-- The headset's hostname and IP. Point with a controller ray and the trigger. The panel disappears when the stream starts.
-
-## What was tested
-
-By the author, on **one Meta Quest 3**, with the AirFrameXR streamer on an RTX 5090 PC:
-
-- Vulkan rendering of the stream at 90 Hz, HEVC Main10 (10-bit), BT.709 full range.
-- The RGB chroma key (green key colour).
-- The welcome panel.
-- Controllers, in several different games.
-- The 1.0 build (pinch removed): runs well and the Vulkan rendering is reactive (the author's report, no measurements). 1.3.0 differs
-  from 1.0 by the version number and the panel subtitle only. 1.5.0 changes the panel only (no version text, last session, smaller floor-height block); the panel layout was checked as a PC render, not yet on a headset.
-
-**Not tested, so do not assume it works:** Quest Pro, Quest 2 and Quest 3S; the floor-height offset in a game; the HSV chroma key; long
-sessions; wired (USB) use and the streamer's USB autolaunch; the Vulkan validation layers (no release build ran with them, so the
-absence of warnings is not proof that the raw Vulkan code is correct); any field-of-view restriction on the Quest.
-
-## Install (sideload)
-
-Download the APK from the [releases](https://github.com/jfbobier/airframexr-metaquest/releases). It is signed with a debug key and its
-package name is `airframexr.client`, so it installs next to a stock ALVR client. Pairing is stored per package: the first time, pair
-it from the streamer ("Find headset...").
-
-```
-adb install -r airframexr-quest-1.5.1.apk
-```
-
-Then start the AirFrameXR streamer on the PC and start the app (it appears as **AirFrameXR**). It pairs with the AirFrameXR streamer
-and is not meant for a stock ALVR server.
+Steam Frame with Developer Mode on: see [`steam_frame/TESTING.md`](steam_frame/TESTING.md). Releases are a `.tar.gz` with the
+program, a launcher that keeps a log, and an install script.
 
 ## Build
 
-Linux or WSL: the Android SDK platform 34 and build-tools 34, NDK r26b (26.1.10909125), `cargo-apk`, `cargo-ndk`, the Rust
-`aarch64-linux-android` target and `unzip`.
+Linux or WSL with `clang`, the `aarch64-linux-gnu` binutils and kernel headers (Arch: `aarch64-linux-gnu-gcc`,
+`aarch64-linux-gnu-linux-api-headers`; Debian/Ubuntu: `binutils-aarch64-linux-gnu`, `linux-libc-dev-arm64-cross`), Docker, and
+the Rust `aarch64-unknown-linux-gnu` target.
 
 ```
 git submodule update --init openvr
-cargo xtask prepare-deps --platform android
-export JAVA_HOME=... ANDROID_HOME=~/Android/Sdk ANDROID_SDK_ROOT=~/Android/Sdk \
-       ANDROID_NDK_HOME=~/Android/Sdk/ndk/26.1.10909125
-cargo xtask build-client --release            # build/alvr_client_android/alvr_client_android.apk
+steam_frame/make_sysroot.sh        # once: Valve's Steam Runtime 3 arm64 SDK as a sysroot (3.3 GB download)
+steam_frame/build.sh               # build/steam-frame/airframexr-steamframe-<version>-arm64.tar.gz
 ```
 
-The SPIR-V of the staging shaders is committed; `alvr/graphics/resources/compile_staging_shaders.sh` regenerates it with the NDK's
-`glslc`. The app version (1.5.1, which cargo-apk turns into the Android `versionName`) is the `alvr_client_openxr` crate's version in
-`alvr/client_openxr/Cargo.toml`. The ALVR protocol version the streamer checks is `alvr_common`'s, still 20.14.1.
+The program is the `alvr_client_steamframe` crate; nearly all of its code is shared with the Quest client
+(`alvr_client_openxr`, `alvr_client_core`, `alvr_graphics`). The Linux-only parts are the V4L2 decoder
+(`alvr/client_core/src/video_decoder/linux.rs`) and the dmabuf import in the staging pass (`alvr/graphics/src/staging.rs`,
+`staging_fragment_yuv.frag`). The Quest APK builds as before (`README-QUEST.md`).
 
 ## Credits
 
-This client is a fork of **[ALVR](https://github.com/alvr-org/ALVR)** at tag `v20.14.1`, and it speaks the ALVR protocol version 20.
-The streaming protocol, the client core, the OpenXR client, the video decoder path, the foveated-encoding decoding, the lobby, the
-tracking and input code, the settings and the build system are the work of polygraphene, the alvr-org contributors and everyone listed
-in [`README-ALVR.md`](README-ALVR.md) (the unchanged upstream README). Nearly everything outside the renderer and the panel is theirs,
-and this fork would not exist without it. AirFrameXR is an independent project and is not affiliated with the ALVR project.
+A fork of **[ALVR](https://github.com/alvr-org/ALVR)** at tag `v20.14.1`, speaking the ALVR protocol version 20: the streaming
+protocol, the client core, the OpenXR client, the foveated-encoding decoding, the tracking and input code and the build system are
+the work of polygraphene and the alvr-org contributors ([`README-ALVR.md`](README-ALVR.md)). AirFrameXR is an independent project,
+not affiliated with the ALVR project or with Valve.
 
-**.BarThi** pushed for this Meta Quest fork with Vulkan, and tested it. Thank you.
-
-The base is `v20.14.1` and not upstream `master` because the AirFrameXR streamer speaks the 20.14.1 protocol, and `master`
-(21.0.0-dev) does not.
+The V4L2 calls go through **[v4l2r](https://github.com/Gnurou/v4l2r)** (MIT). What other projects found on the Frame (the decoder
+device, no Vulkan Video, the 144 Hz listing, the stock ALVR client's failure in Lepton) guided the design; no code was taken from
+them.
 
 ## Privacy
 
-The app collects, stores and sends no personal data and makes no internet connection: see [`PRIVACY.md`](PRIVACY.md).
+The app collects, stores and sends no personal data and makes no internet connection: it talks only to the AirFrameXR streamer
+on your PC, over your own network (as the Quest client, [`PRIVACY.md`](PRIVACY.md)).
 
 ## License
 

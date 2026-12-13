@@ -106,16 +106,22 @@ pub fn init_logging() {
                 .with_max_level(alvr_common::log::LevelFilter::Info),
         );
     }
+    // Steam Frame: the local log is the testers' log file, so it keeps every line (info and up by
+    // default, RUST_LOG to change it) with a timestamp; only the copy mirrored to the streamer
+    // follows the streamer's filter.
     #[cfg(not(target_os = "android"))]
     {
         use std::io::Write;
-        env_logger::builder()
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
             .format(|f, record| {
-                if send_log(record) {
-                    writeln!(f, "{}", record.args())
-                } else {
-                    Ok(())
-                }
+                send_log(record);
+                writeln!(
+                    f,
+                    "{} {:<5} {}",
+                    f.timestamp_millis(),
+                    record.level(),
+                    record.args()
+                )
             })
             .try_init()
             .ok();
