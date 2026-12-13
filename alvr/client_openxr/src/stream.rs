@@ -120,9 +120,14 @@ impl StreamContext {
         let xr_exts = xr_session.instance().exts();
 
         if xr_exts.fb_display_refresh_rate.is_some() {
-            xr_session
-                .request_display_refresh_rate(config.refresh_rate_hint)
-                .unwrap();
+            // SteamVR (Steam Frame) lists rates but picks the rate itself and refuses requests:
+            // stream at whatever the runtime runs instead of crashing.
+            if let Err(e) = xr_session.request_display_refresh_rate(config.refresh_rate_hint) {
+                alvr_common::warn!(
+                    "Display refresh rate {} Hz refused by the runtime: {e}",
+                    config.refresh_rate_hint
+                );
+            }
         }
 
         let foveation_profile = if let Some(config) = &config.clientside_foveation_config {

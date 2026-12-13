@@ -131,7 +131,10 @@ pub fn entry_point() {
 
     let platform = alvr_system_info::platform();
 
+    #[cfg(not(target_os = "linux"))]
     let xr_entry = unsafe { xr::Entry::load_from(Path::new("libopenxr_loader.so")).unwrap() };
+    #[cfg(target_os = "linux")]
+    let xr_entry = load_linux_openxr_loader();
 
     #[cfg(target_os = "android")]
     xr_entry.initialize_android_loader().unwrap();
@@ -154,7 +157,9 @@ pub fn entry_point() {
     {
         exts.khr_android_create_instance = true;
     }
-    exts.khr_convert_timespec_time = true;
+    // Only the clock for the timing reports (xr_runtime_now); without it they are skipped. SteamVR's
+    // runtime on the Steam Frame was reported without it (the stock client panicked there).
+    exts.khr_convert_timespec_time = available_extensions.khr_convert_timespec_time;
     exts.khr_vulkan_enable2 = true;
 
     let available_layers = xr_entry.enumerate_layers().unwrap();
@@ -225,6 +230,16 @@ pub fn entry_point() {
         } else {
             vec![90.0]
         };
+        // SteamVR on the Steam Frame was seen listing only 144 Hz while the panel ran at 72 Hz, and
+        // it refuses rate changes: offer the streamer the rate the display runs at.
+        #[cfg(target_os = "linux")]
+        let refresh_rates = match xr_session.get_display_refresh_rate() {
+            Ok(current) if exts.fb_display_refresh_rate && current > 0.0 => {
+                info!("Display refresh rates listed {refresh_rates:?}, running at {current} Hz");
+                vec![current]
+            }
+            _ => refresh_rates,
+        };
 
         if exts.fb_color_space {
             xr_session
@@ -291,9 +306,14 @@ pub fn entry_point() {
 
                             xr_session.end().unwrap();
                         }
-                        xr::SessionState::EXITING | xr::SessionState::LOSS_PENDING => {
-                            break 'render_loop
-                        }
+                        // On the Steam Frame the client is a process that SteamVR asks to quit:
+                        // leave instead of creating a new session (the Quest's activity lifecycle
+                        // does that part on Android).
+                        #[cfg(target_os = "linux")]
+                        xr::SessionState::EXITING => break 'session_loop,
+                        #[cfg(not(target_os = "linux"))]
+                        xr::SessionState::EXITING => break 'render_loop,
+                        xr::SessionState::LOSS_PENDING => break 'render_loop,
                         _ => (),
                     },
                     xr::Event::ReferenceSpaceChangePending(event) => {
@@ -468,6 +488,41 @@ pub fn entry_point() {
     }
 
     // grapics_context is dropped here
+}
+
+/// SteamVR installs its own loader on the Steam Frame; the system one (if any) comes second.
+/// `AIRFRAMEXR_OPENXR_LOADER` overrides both, for testers.
+#[cfg(target_os = "linux")]
+fn load_linux_openxr_loader() -> xr::Entry {
+    let mut candidates = vec![];
+    if let Ok(path) = std::env::var("AIRFRAMEXR_OPENXR_LOADER") {
+        candidates.push(path);
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        candidates.push(format!(
+            "{home}/.steam/steam/steamapps/common/SteamVR/bin/linuxarm64/libopenxr_loader.so"
+        ));
+    }
+    candidates.extend(
+        [
+            "/opt/steamvr/bin/linuxarm64/libopenxr_loader.so",
+            "libopenxr_loader.so.1",
+            "libopenxr_loader.so",
+        ]
+        .map(String::from),
+    );
+
+    for path in &candidates {
+        match unsafe { xr::Entry::load_from(Path::new(path)) } {
+            Ok(entry) => {
+                info!("OpenXR loader: {path}");
+                return entry;
+            }
+            Err(e) => info!("OpenXR loader {path}: {e}"),
+        }
+    }
+
+    panic!("No OpenXR loader found (tried {candidates:?}); is SteamVR running?");
 }
 
 #[allow(unused)]

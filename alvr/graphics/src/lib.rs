@@ -7,6 +7,31 @@ pub use lobby::*;
 pub use panel::*;
 pub use stream::*;
 
+/// A decoded picture on the Steam Frame (Linux): a capture buffer of the V4L2 decoder, exported as
+/// dmabuf(s), NV12 (8 bit) or P010 (10 bit, value in the high bits of 16). The decoder source hands
+/// out a pointer to one of these where Android hands out an AHardwareBuffer.
+#[cfg(target_os = "linux")]
+pub struct DmabufFrame {
+    /// Visible picture size, in luma samples
+    pub width: u32,
+    pub height: u32,
+    pub ten_bit: bool,
+    pub luma: DmabufPlane,
+    /// Interleaved Cb/Cr at half resolution in both directions
+    pub chroma: DmabufPlane,
+    /// Keeps the buffer away from the decoder while alive: the staging pass keeps a clone until the
+    /// GPU is done reading it.
+    pub hold: std::sync::Arc<dyn std::any::Any + Send + Sync>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+pub struct DmabufPlane {
+    pub fd: std::sync::Arc<std::os::fd::OwnedFd>,
+    pub offset: u64,
+    pub row_pitch: u64,
+}
+
 use alvr_common::{
     anyhow::{anyhow, bail, Context, Result},
     glam::{Mat4, UVec2, Vec4},
@@ -352,10 +377,27 @@ impl GraphicsContext {
         let available_device_extensions =
             unsafe { ash_instance.enumerate_device_extension_properties(physical_device) }
                 .context("vkEnumerateDeviceExtensionProperties")?;
-        for required in [
+        #[cfg(target_os = "android")]
+        let required_extensions = vec![
             ash::android::external_memory_android_hardware_buffer::NAME,
             ash::ext::queue_family_foreign::NAME,
-        ] {
+        ];
+        // Steam Frame: the V4L2 decoder's pictures are dmabufs, imported with an explicit (linear)
+        // layout. VK_EXT_image_drm_format_modifier needs VK_KHR_image_format_list below Vulkan 1.2.
+        #[cfg(not(target_os = "android"))]
+        let required_extensions = {
+            let mut extensions = vec![
+                ash::khr::external_memory_fd::NAME,
+                ash::ext::external_memory_dma_buf::NAME,
+                ash::ext::image_drm_format_modifier::NAME,
+                ash::ext::queue_family_foreign::NAME,
+            ];
+            if api_version < vk::API_VERSION_1_2 {
+                extensions.push(ash::khr::image_format_list::NAME);
+            }
+            extensions
+        };
+        for required in required_extensions {
             let available = available_device_extensions
                 .iter()
                 .any(|e| e.extension_name_as_c_str().ok() == Some(required));
@@ -387,15 +429,17 @@ impl GraphicsContext {
         let mut physical_device_features = exposed_adapter
             .adapter
             .physical_device_features(&device_extensions, features);
+        let device_info = physical_device_features.add_to_device_create(
+            vk::DeviceCreateInfo::default()
+                .queue_create_infos(&queue_infos)
+                .enabled_extension_names(&device_extension_ptrs),
+        );
+        // The YCbCr sampler of the AHardwareBuffer import; the Steam Frame converts in its shader
+        #[cfg(target_os = "android")]
         let mut ycbcr_features =
             vk::PhysicalDeviceSamplerYcbcrConversionFeatures::default().sampler_ycbcr_conversion(true);
-        let device_info = physical_device_features
-            .add_to_device_create(
-                vk::DeviceCreateInfo::default()
-                    .queue_create_infos(&queue_infos)
-                    .enabled_extension_names(&device_extension_ptrs),
-            )
-            .push_next(&mut ycbcr_features);
+        #[cfg(target_os = "android")]
+        let device_info = device_info.push_next(&mut ycbcr_features);
 
         let raw_device = (bridge.create_device)(get_instance_proc_addr, physical_device, &device_info)
             .context("xrCreateVulkanDeviceKHR")?;

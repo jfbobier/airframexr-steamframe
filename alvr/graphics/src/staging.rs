@@ -22,10 +22,18 @@
 //! It was not done: it needs the YCbCr sampler inside the wgpu pipeline, which wgpu cannot express
 //! (raw pipeline for the whole reprojection shader), and it can only be justified by a measurement.
 //! This file is the 1:1 port of the GLES two-pass structure.
+//!
+//! Steam Frame (Linux): the decoder's picture is a V4L2 capture buffer exported as dmabuf(s)
+//! (`DmabufFrame`, NV12 or P010). Its luma and chroma planes are imported as two plain images with
+//! an explicit linear layout (VK_EXT_image_drm_format_modifier) and converted by
+//! `staging_fragment_yuv.frag`; the rest of the pass (render pass, frames in flight, wgpu fence) is
+//! shared. Written without a device: import errors are logged and the frame is repeated.
 
 use crate::GraphicsContext;
 use alvr_common::{error, glam::UVec2};
-use ash::{android::external_memory_android_hardware_buffer as ahb_ext, vk};
+#[cfg(target_os = "android")]
+use ash::android::external_memory_android_hardware_buffer as ahb_ext;
+use ash::vk;
 use std::{
     cell::RefCell,
     ffi::c_void,
@@ -38,7 +46,17 @@ use std::{
 use wgpu::{hal::api, CommandEncoder, Maintain, Texture};
 
 const VERTEX_SHADER: &[u8] = include_bytes!("../resources/staging_vertex.spv");
+#[cfg(target_os = "android")]
 const FRAGMENT_SHADER: &[u8] = include_bytes!("../resources/staging_fragment.spv");
+#[cfg(not(target_os = "android"))]
+const FRAGMENT_SHADER: &[u8] = include_bytes!("../resources/staging_fragment_yuv.spv");
+
+// Push constants: the vertex shader's view index, then (Steam Frame) the YUV conversion
+const VERTEX_PUSH_SIZE: u32 = 4;
+#[cfg(not(target_os = "android"))]
+const FRAGMENT_PUSH_OFFSET: u32 = 16;
+#[cfg(not(target_os = "android"))]
+const FRAGMENT_PUSH_SIZE: u32 = 6 * 4;
 
 /// Frames whose imported buffers are still potentially in use by the GPU. When reached, the CPU
 /// waits (the GLES driver did the equivalent implicitly).
@@ -69,13 +87,10 @@ fn describe_buffer(buffer: *mut c_void) -> (u32, u32) {
     (desc.width, desc.height)
 }
 
-#[cfg(not(target_os = "android"))]
-fn describe_buffer(_buffer: *mut c_void) -> (u32, u32) {
-    unimplemented!("AHardwareBuffer is Android only")
-}
 
 /// Everything that decides the YCbCr conversion; the sampler, the descriptor layout and the
 /// pipeline are rebuilt when the decoder starts producing a different format.
+#[cfg(target_os = "android")]
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct YcbcrKey {
     format: i32,
@@ -88,6 +103,7 @@ struct YcbcrKey {
     linear_chroma_filter: bool,
 }
 
+#[cfg(target_os = "android")]
 struct YcbcrState {
     key: YcbcrKey,
     conversion: vk::SamplerYcbcrConversion,
@@ -98,6 +114,7 @@ struct YcbcrState {
     descriptor_pool: vk::DescriptorPool,
 }
 
+#[cfg(target_os = "android")]
 #[derive(Clone, Copy)]
 struct YcbcrHandles {
     conversion: vk::SamplerYcbcrConversion,
@@ -108,16 +125,31 @@ struct YcbcrHandles {
 }
 
 /// One imported decoder buffer, alive until the GPU is done with the frame that sampled it.
+/// Android: one YCbCr image; Steam Frame: the luma and chroma images.
 struct FrameResources {
     id: u64,
-    image: vk::Image,
-    memory: vk::DeviceMemory,
-    view: vk::ImageView,
+    images: Vec<vk::Image>,
+    memories: Vec<vk::DeviceMemory>,
+    views: Vec<vk::ImageView>,
     descriptor_set: vk::DescriptorSet,
+    // Steam Frame: the decoder gets its buffer back once this is dropped
+    #[cfg(not(target_os = "android"))]
+    _hold: Arc<dyn std::any::Any + Send + Sync>,
+}
+
+/// Steam Frame: the YUV conversion pipeline, fixed for the whole stream.
+#[cfg(not(target_os = "android"))]
+struct YuvPipeline {
+    sampler: vk::Sampler,
+    set_layout: vk::DescriptorSetLayout,
+    pipeline_layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+    descriptor_pool: vk::DescriptorPool,
 }
 
 #[derive(Default)]
 struct Inner {
+    #[cfg(target_os = "android")]
     ycbcr: Option<YcbcrState>,
     frames: Vec<FrameResources>,
     next_id: u64,
@@ -129,7 +161,12 @@ pub struct StagingRenderer {
 
     instance: ash::Instance,
     device: ash::Device,
+    #[cfg(target_os = "android")]
     ahb_fn: ahb_ext::Device,
+    #[cfg(not(target_os = "android"))]
+    memory_fd_fn: ash::khr::external_memory_fd::Device,
+    #[cfg(not(target_os = "android"))]
+    yuv: YuvPipeline,
     memory_properties: vk::PhysicalDeviceMemoryProperties,
     queue_family_index: u32,
 
@@ -172,7 +209,10 @@ impl StagingRenderer {
         };
         let memory_properties =
             unsafe { instance.get_physical_device_memory_properties(physical_device) };
+        #[cfg(target_os = "android")]
         let ahb_fn = ahb_ext::Device::new(&instance, &device);
+        #[cfg(not(target_os = "android"))]
+        let memory_fd_fn = ash::khr::external_memory_fd::Device::new(&instance, &device);
 
         let target_format = wgpu_format_to_vk(target_format);
         let extent = vk::Extent2D {
@@ -284,11 +324,19 @@ impl StagingRenderer {
             framebuffers.push(framebuffer);
         }
 
+        #[cfg(not(target_os = "android"))]
+        let yuv = create_yuv_pipeline(&device, render_pass, vertex_module, fragment_module);
+
         Self {
             context,
             instance,
             device,
+            #[cfg(target_os = "android")]
             ahb_fn,
+            #[cfg(not(target_os = "android"))]
+            memory_fd_fn,
+            #[cfg(not(target_os = "android"))]
+            yuv,
             memory_properties,
             queue_family_index,
             declared_full_range_bt709,
@@ -313,7 +361,8 @@ impl StagingRenderer {
     /// stays in use (the frame is repeated) instead of crashing the stream.
     ///
     /// # Safety
-    /// `hardware_buffer` must be a valid AHardwareBuffer that stays valid until this call returns.
+    /// `hardware_buffer` must be a valid AHardwareBuffer (Android) or `DmabufFrame` (Linux) that
+    /// stays valid until this call returns.
     pub unsafe fn record(&self, encoder: &mut CommandEncoder, hardware_buffer: *mut c_void) {
         if hardware_buffer.is_null() {
             return;
@@ -346,10 +395,10 @@ impl StagingRenderer {
         let completed = self.completed_id.load(Ordering::SeqCst);
         let mut inner = self.inner.borrow_mut();
 
-        let Inner { ycbcr, frames, .. } = &mut *inner;
-        frames.retain(|frame| {
+        let pool = self.descriptor_pool(&inner);
+        inner.frames.retain(|frame| {
             if frame.id <= completed {
-                unsafe { self.destroy_frame(ycbcr.as_ref(), frame) };
+                unsafe { self.destroy_frame(pool, frame) };
                 false
             } else {
                 true
@@ -357,17 +406,34 @@ impl StagingRenderer {
         });
     }
 
-    unsafe fn destroy_frame(&self, ycbcr: Option<&YcbcrState>, frame: &FrameResources) {
-        if let Some(ycbcr) = ycbcr {
-            self.device
-                .free_descriptor_sets(ycbcr.descriptor_pool, &[frame.descriptor_set])
-                .ok();
-        }
-        self.device.destroy_image_view(frame.view, None);
-        self.device.destroy_image(frame.image, None);
-        self.device.free_memory(frame.memory, None);
+    #[cfg(target_os = "android")]
+    fn descriptor_pool(&self, inner: &Inner) -> Option<vk::DescriptorPool> {
+        inner.ycbcr.as_ref().map(|ycbcr| ycbcr.descriptor_pool)
     }
 
+    #[cfg(not(target_os = "android"))]
+    fn descriptor_pool(&self, _inner: &Inner) -> Option<vk::DescriptorPool> {
+        Some(self.yuv.descriptor_pool)
+    }
+
+    unsafe fn destroy_frame(&self, pool: Option<vk::DescriptorPool>, frame: &FrameResources) {
+        if let Some(pool) = pool {
+            self.device
+                .free_descriptor_sets(pool, &[frame.descriptor_set])
+                .ok();
+        }
+        for view in &frame.views {
+            self.device.destroy_image_view(*view, None);
+        }
+        for image in &frame.images {
+            self.device.destroy_image(*image, None);
+        }
+        for memory in &frame.memories {
+            self.device.free_memory(*memory, None);
+        }
+    }
+
+    #[cfg(target_os = "android")]
     unsafe fn destroy_ycbcr(&self, ycbcr: &YcbcrState) {
         // destroying the pool frees its sets
         self.device.destroy_descriptor_pool(ycbcr.descriptor_pool, None);
@@ -378,6 +444,7 @@ impl StagingRenderer {
         self.device.destroy_sampler_ycbcr_conversion(ycbcr.conversion, None);
     }
 
+    #[cfg(target_os = "android")]
     unsafe fn create_ycbcr_state(&self, key: YcbcrKey) -> YcbcrState {
         let device = &self.device;
 
@@ -443,72 +510,18 @@ impl StagingRenderer {
             "vkCreateDescriptorSetLayout",
         );
 
-        let set_layouts = [set_layout];
         let push_constant_ranges = [vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::VERTEX)
             .offset(0)
-            .size(4)]; // view_idx
-        let pipeline_layout = ck(
-            device.create_pipeline_layout(
-                &vk::PipelineLayoutCreateInfo::default()
-                    .set_layouts(&set_layouts)
-                    .push_constant_ranges(&push_constant_ranges),
-                None,
-            ),
-            "vkCreatePipelineLayout",
+            .size(VERTEX_PUSH_SIZE)]; // view_idx
+        let (pipeline_layout, pipeline) = create_pipeline(
+            device,
+            self.render_pass,
+            self.vertex_module,
+            self.fragment_module,
+            set_layout,
+            &push_constant_ranges,
         );
-
-        let stages = [
-            vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::VERTEX)
-                .module(self.vertex_module)
-                .name(c"main"),
-            vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::FRAGMENT)
-                .module(self.fragment_module)
-                .name(c"main"),
-        ];
-        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
-        let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
-            .topology(vk::PrimitiveTopology::TRIANGLE_STRIP);
-        let viewport_state = vk::PipelineViewportStateCreateInfo::default()
-            .viewport_count(1)
-            .scissor_count(1);
-        let rasterization = vk::PipelineRasterizationStateCreateInfo::default()
-            .polygon_mode(vk::PolygonMode::FILL)
-            .cull_mode(vk::CullModeFlags::NONE)
-            .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
-            .line_width(1.0);
-        let multisample = vk::PipelineMultisampleStateCreateInfo::default()
-            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-        let blend_attachments = [vk::PipelineColorBlendAttachmentState::default()
-            .blend_enable(false)
-            .color_write_mask(vk::ColorComponentFlags::RGBA)];
-        let color_blend =
-            vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
-        let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
-        let dynamic_state =
-            vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
-
-        let pipelines = device
-            .create_graphics_pipelines(
-                vk::PipelineCache::null(),
-                &[vk::GraphicsPipelineCreateInfo::default()
-                    .stages(&stages)
-                    .vertex_input_state(&vertex_input)
-                    .input_assembly_state(&input_assembly)
-                    .viewport_state(&viewport_state)
-                    .rasterization_state(&rasterization)
-                    .multisample_state(&multisample)
-                    .color_blend_state(&color_blend)
-                    .dynamic_state(&dynamic_state)
-                    .layout(pipeline_layout)
-                    .render_pass(self.render_pass)
-                    .subpass(0)],
-                None,
-            )
-            .map_err(|(_, e)| e);
-        let pipeline = ck(pipelines, "vkCreateGraphicsPipelines")[0];
 
         let pool_sizes = [vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
@@ -540,6 +553,7 @@ impl StagingRenderer {
         self.reclaim_completed_frames();
     }
 
+    #[cfg(target_os = "android")]
     unsafe fn record_raw(&self, command_buffer: vk::CommandBuffer, hardware_buffer: *mut c_void) {
         self.reclaim_completed_frames();
 
@@ -759,9 +773,9 @@ impl StagingRenderer {
         inner.last_recorded_id = Some(id);
         inner.frames.push(FrameResources {
             id,
-            image,
-            memory,
-            view,
+            images: vec![image],
+            memories: vec![memory],
+            views: vec![view],
             descriptor_set,
         });
         drop(inner);
@@ -786,7 +800,24 @@ impl StagingRenderer {
             &[acquire_barrier],
         );
 
-        // The two eyes, same order and same source as the GLES loop over the framebuffers
+        self.draw_views(
+            command_buffer,
+            ycbcr.pipeline,
+            ycbcr.pipeline_layout,
+            descriptor_set,
+            None,
+        );
+    }
+
+    /// The two eyes, same order and same source as the GLES loop over the framebuffers.
+    unsafe fn draw_views(
+        &self,
+        command_buffer: vk::CommandBuffer,
+        pipeline: vk::Pipeline,
+        pipeline_layout: vk::PipelineLayout,
+        descriptor_set: vk::DescriptorSet,
+        fragment_push: Option<(u32, &[u8])>,
+    ) {
         for (view_idx, framebuffer) in self.framebuffers.iter().enumerate() {
             self.device.cmd_begin_render_pass(
                 command_buffer,
@@ -799,11 +830,8 @@ impl StagingRenderer {
                     }),
                 vk::SubpassContents::INLINE,
             );
-            self.device.cmd_bind_pipeline(
-                command_buffer,
-                vk::PipelineBindPoint::GRAPHICS,
-                ycbcr.pipeline,
-            );
+            self.device
+                .cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::GRAPHICS, pipeline);
             self.device.cmd_set_viewport(
                 command_buffer,
                 0,
@@ -827,20 +855,460 @@ impl StagingRenderer {
             self.device.cmd_bind_descriptor_sets(
                 command_buffer,
                 vk::PipelineBindPoint::GRAPHICS,
-                ycbcr.pipeline_layout,
+                pipeline_layout,
                 0,
                 &[descriptor_set],
                 &[],
             );
             self.device.cmd_push_constants(
                 command_buffer,
-                ycbcr.pipeline_layout,
+                pipeline_layout,
                 vk::ShaderStageFlags::VERTEX,
                 0,
                 &(view_idx as i32).to_le_bytes(),
             );
+            if let Some((offset, bytes)) = fragment_push {
+                self.device.cmd_push_constants(
+                    command_buffer,
+                    pipeline_layout,
+                    vk::ShaderStageFlags::FRAGMENT,
+                    offset,
+                    bytes,
+                );
+            }
             self.device.cmd_draw(command_buffer, 4, 1, 0, 0);
             self.device.cmd_end_render_pass(command_buffer);
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    unsafe fn record_raw(&self, command_buffer: vk::CommandBuffer, frame: *mut c_void) {
+        use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
+
+        // SAFETY: the decoder source hands out a DmabufFrame that lives until its next call
+        let frame = &*frame.cast::<crate::DmabufFrame>().cast_const();
+
+        self.reclaim_completed_frames();
+        while self.inner.borrow().frames.len() >= MAX_FRAMES_IN_FLIGHT {
+            self.wait_for_gpu();
+        }
+
+        let (luma_format, chroma_format) = if frame.ten_bit {
+            (vk::Format::R16_UNORM, vk::Format::R16G16_UNORM)
+        } else {
+            (vk::Format::R8_UNORM, vk::Format::R8G8_UNORM)
+        };
+        let planes = [
+            (luma_format, frame.width, frame.height, &frame.luma),
+            (
+                chroma_format,
+                frame.width.div_ceil(2),
+                frame.height.div_ceil(2),
+                &frame.chroma,
+            ),
+        ];
+
+        let mut images = vec![];
+        let mut memories = vec![];
+        let mut views = vec![];
+        let cleanup = |images: &[vk::Image], memories: &[vk::DeviceMemory], views: &[vk::ImageView]| {
+            for view in views {
+                self.device.destroy_image_view(*view, None);
+            }
+            for image in images {
+                self.device.destroy_image(*image, None);
+            }
+            for memory in memories {
+                self.device.free_memory(*memory, None);
+            }
+        };
+
+        // 1. Import each plane: an image with the decoder's layout, bound to the dmabuf
+        for (format, width, height, plane) in planes {
+            let plane_layouts = [vk::SubresourceLayout {
+                offset: plane.offset,
+                size: 0,
+                row_pitch: plane.row_pitch,
+                array_pitch: 0,
+                depth_pitch: 0,
+            }];
+            let mut modifier_info = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
+                .drm_format_modifier(0) // DRM_FORMAT_MOD_LINEAR
+                .plane_layouts(&plane_layouts);
+            let mut external_memory_info = vk::ExternalMemoryImageCreateInfo::default()
+                .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+            let image_info = vk::ImageCreateInfo::default()
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(format)
+                .extent(vk::Extent3D {
+                    width,
+                    height,
+                    depth: 1,
+                })
+                .mip_levels(1)
+                .array_layers(1)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+                .usage(vk::ImageUsageFlags::SAMPLED)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                .initial_layout(vk::ImageLayout::UNDEFINED)
+                .push_next(&mut external_memory_info)
+                .push_next(&mut modifier_info);
+            let image = match self.device.create_image(&image_info, None) {
+                Ok(image) => image,
+                Err(e) => {
+                    error!(
+                        "vkCreateImage (dmabuf {format:?} {width}x{height} offset {} pitch {}) \
+                         failed: {e:?}, repeating frame",
+                        plane.offset, plane.row_pitch
+                    );
+                    cleanup(&images, &memories, &views);
+                    return;
+                }
+            };
+            images.push(image);
+
+            let requirements = self.device.get_image_memory_requirements(image);
+            let mut fd_properties = vk::MemoryFdPropertiesKHR::default();
+            if let Err(e) = self.memory_fd_fn.get_memory_fd_properties(
+                vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
+                plane.fd.as_raw_fd(),
+                &mut fd_properties,
+            ) {
+                error!("vkGetMemoryFdPropertiesKHR failed: {e:?}, repeating frame");
+                cleanup(&images, &memories, &views);
+                return;
+            }
+            let memory_type_bits = requirements.memory_type_bits & fd_properties.memory_type_bits;
+            let Some(memory_type_index) = (0..self.memory_properties.memory_type_count)
+                .find(|i| memory_type_bits & (1 << i) != 0)
+            else {
+                error!(
+                    "No memory type for the dmabuf (image {:#x}, dmabuf {:#x}), repeating frame",
+                    requirements.memory_type_bits, fd_properties.memory_type_bits
+                );
+                cleanup(&images, &memories, &views);
+                return;
+            };
+
+            // Vulkan takes ownership of the fd only on success
+            let fd = match plane.fd.try_clone() {
+                Ok(fd) => fd,
+                Err(e) => {
+                    error!("dup of the decoder dmabuf failed: {e}, repeating frame");
+                    cleanup(&images, &memories, &views);
+                    return;
+                }
+            };
+            let raw_fd = fd.into_raw_fd();
+            let mut import_info = vk::ImportMemoryFdInfoKHR::default()
+                .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
+                .fd(raw_fd);
+            let mut dedicated_info = vk::MemoryDedicatedAllocateInfo::default().image(image);
+            let memory = match self.device.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(requirements.size)
+                    .memory_type_index(memory_type_index)
+                    .push_next(&mut dedicated_info)
+                    .push_next(&mut import_info),
+                None,
+            ) {
+                Ok(memory) => memory,
+                Err(e) => {
+                    drop(std::os::fd::OwnedFd::from_raw_fd(raw_fd));
+                    error!("vkAllocateMemory (dmabuf import) failed: {e:?}, repeating frame");
+                    cleanup(&images, &memories, &views);
+                    return;
+                }
+            };
+            memories.push(memory);
+            if let Err(e) = self.device.bind_image_memory(image, memory, 0) {
+                error!("vkBindImageMemory (dmabuf) failed: {e:?}, repeating frame");
+                cleanup(&images, &memories, &views);
+                return;
+            }
+
+            match self.device.create_image_view(
+                &vk::ImageViewCreateInfo::default()
+                    .image(image)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(format)
+                    .subresource_range(color_range()),
+                None,
+            ) {
+                Ok(view) => views.push(view),
+                Err(e) => {
+                    error!("vkCreateImageView (dmabuf) failed: {e:?}, repeating frame");
+                    cleanup(&images, &memories, &views);
+                    return;
+                }
+            }
+        }
+
+        // 2. Descriptor set: luma, chroma (immutable samplers)
+        let set_layouts = [self.yuv.set_layout];
+        let descriptor_set = match self.device.allocate_descriptor_sets(
+            &vk::DescriptorSetAllocateInfo::default()
+                .descriptor_pool(self.yuv.descriptor_pool)
+                .set_layouts(&set_layouts),
+        ) {
+            Ok(sets) => sets[0],
+            Err(e) => {
+                error!("vkAllocateDescriptorSets failed: {e:?}, repeating frame");
+                cleanup(&images, &memories, &views);
+                return;
+            }
+        };
+        let image_infos = views.iter().map(|view| {
+            [vk::DescriptorImageInfo::default()
+                .image_view(*view)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)]
+        });
+        let image_infos = image_infos.collect::<Vec<_>>();
+        let writes = image_infos
+            .iter()
+            .enumerate()
+            .map(|(binding, info)| {
+                vk::WriteDescriptorSet::default()
+                    .dst_set(descriptor_set)
+                    .dst_binding(binding as u32)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(info)
+            })
+            .collect::<Vec<_>>();
+        self.device.update_descriptor_sets(&writes, &[]);
+
+        let mut inner = self.inner.borrow_mut();
+        let id = inner.next_id;
+        inner.next_id += 1;
+        inner.last_recorded_id = Some(id);
+        inner.frames.push(FrameResources {
+            id,
+            images: images.clone(),
+            memories,
+            views,
+            descriptor_set,
+            _hold: Arc::clone(&frame.hold),
+        });
+        drop(inner);
+
+        // 3. Acquire the planes from the decoder (foreign queue), keeping their contents, as the
+        // Quest path does with the AHardwareBuffer
+        let barriers = images
+            .iter()
+            .map(|image| {
+                vk::ImageMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::empty())
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
+                    .dst_queue_family_index(self.queue_family_index)
+                    .image(*image)
+                    .subresource_range(color_range())
+            })
+            .collect::<Vec<_>>();
+        self.device.cmd_pipeline_barrier(
+            command_buffer,
+            vk::PipelineStageFlags::TOP_OF_PIPE,
+            vk::PipelineStageFlags::FRAGMENT_SHADER,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &barriers,
+        );
+
+        // 4. Conversion constants: BT.709, range as the stream declares it (the AirFrameXR
+        // streamer: full), 8 or 10 bit
+        let max = if frame.ten_bit { 1023.0 } else { 255.0 };
+        let sample_scale: f32 = if frame.ten_bit { 65535.0 / 65472.0 } else { 1.0 };
+        let (luma_offset, luma_scale, chroma_scale) = if self.declared_full_range_bt709 {
+            (0.0, 1.0, 1.0)
+        } else {
+            let step = if frame.ten_bit { 4.0 } else { 1.0 };
+            (16.0 * step / max, max / (219.0 * step), max / (224.0 * step))
+        };
+        let chroma_center: f32 = if frame.ten_bit { 512.0 / 1023.0 } else { 128.0 / 255.0 };
+        let chroma_shift_u = 0.5 / frame.width as f32;
+        let constants: [f32; 6] = [
+            sample_scale,
+            luma_offset,
+            luma_scale,
+            chroma_center,
+            chroma_scale,
+            chroma_shift_u,
+        ];
+        let bytes = constants
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect::<Vec<u8>>();
+
+        self.draw_views(
+            command_buffer,
+            self.yuv.pipeline,
+            self.yuv.pipeline_layout,
+            descriptor_set,
+            Some((FRAGMENT_PUSH_OFFSET, &bytes)),
+        );
+    }
+}
+
+/// The staging pipeline: full screen quad, one sampled source, dynamic viewport.
+unsafe fn create_pipeline(
+    device: &ash::Device,
+    render_pass: vk::RenderPass,
+    vertex_module: vk::ShaderModule,
+    fragment_module: vk::ShaderModule,
+    set_layout: vk::DescriptorSetLayout,
+    push_constant_ranges: &[vk::PushConstantRange],
+) -> (vk::PipelineLayout, vk::Pipeline) {
+    let set_layouts = [set_layout];
+    let pipeline_layout = ck(
+        device.create_pipeline_layout(
+            &vk::PipelineLayoutCreateInfo::default()
+                .set_layouts(&set_layouts)
+                .push_constant_ranges(&push_constant_ranges),
+            None,
+        ),
+        "vkCreatePipelineLayout",
+    );
+
+    let stages = [
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::VERTEX)
+            .module(vertex_module)
+            .name(c"main"),
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::FRAGMENT)
+            .module(fragment_module)
+            .name(c"main"),
+    ];
+    let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+    let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+        .topology(vk::PrimitiveTopology::TRIANGLE_STRIP);
+    let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+        .viewport_count(1)
+        .scissor_count(1);
+    let rasterization = vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(vk::PolygonMode::FILL)
+        .cull_mode(vk::CullModeFlags::NONE)
+        .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+        .line_width(1.0);
+    let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let blend_attachments = [vk::PipelineColorBlendAttachmentState::default()
+        .blend_enable(false)
+        .color_write_mask(vk::ColorComponentFlags::RGBA)];
+    let color_blend =
+        vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
+    let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+    let dynamic_state =
+        vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+
+    let pipelines = device
+        .create_graphics_pipelines(
+            vk::PipelineCache::null(),
+            &[vk::GraphicsPipelineCreateInfo::default()
+                .stages(&stages)
+                .vertex_input_state(&vertex_input)
+                .input_assembly_state(&input_assembly)
+                .viewport_state(&viewport_state)
+                .rasterization_state(&rasterization)
+                .multisample_state(&multisample)
+                .color_blend_state(&color_blend)
+                .dynamic_state(&dynamic_state)
+                .layout(pipeline_layout)
+                .render_pass(render_pass)
+                .subpass(0)],
+            None,
+        )
+        .map_err(|(_, e)| e);
+    let pipeline = ck(pipelines, "vkCreateGraphicsPipelines")[0];
+
+    (pipeline_layout, pipeline)
+}
+
+/// Steam Frame: luma and chroma samplers (linear, like the GLES external texture defaults), the
+/// conversion constants after the vertex shader's view index.
+#[cfg(not(target_os = "android"))]
+fn create_yuv_pipeline(
+    device: &ash::Device,
+    render_pass: vk::RenderPass,
+    vertex_module: vk::ShaderModule,
+    fragment_module: vk::ShaderModule,
+) -> YuvPipeline {
+    unsafe {
+        let sampler = ck(
+            device.create_sampler(
+                &vk::SamplerCreateInfo::default()
+                    .mag_filter(vk::Filter::LINEAR)
+                    .min_filter(vk::Filter::LINEAR)
+                    .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+                    .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .max_lod(0.0),
+                None,
+            ),
+            "vkCreateSampler (yuv)",
+        );
+
+        let immutable_samplers = [sampler];
+        let bindings = [0, 1].map(|binding| {
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(binding)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+                .immutable_samplers(&immutable_samplers)
+        });
+        let set_layout = ck(
+            device.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+                None,
+            ),
+            "vkCreateDescriptorSetLayout (yuv)",
+        );
+
+        let push_constant_ranges = [
+            vk::PushConstantRange::default()
+                .stage_flags(vk::ShaderStageFlags::VERTEX)
+                .offset(0)
+                .size(VERTEX_PUSH_SIZE),
+            vk::PushConstantRange::default()
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+                .offset(FRAGMENT_PUSH_OFFSET)
+                .size(FRAGMENT_PUSH_SIZE),
+        ];
+        let (pipeline_layout, pipeline) = create_pipeline(
+            device,
+            render_pass,
+            vertex_module,
+            fragment_module,
+            set_layout,
+            &push_constant_ranges,
+        );
+
+        let pool_sizes = [vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .descriptor_count(2 * (MAX_FRAMES_IN_FLIGHT as u32 + 2))];
+        let descriptor_pool = ck(
+            device.create_descriptor_pool(
+                &vk::DescriptorPoolCreateInfo::default()
+                    .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET)
+                    .max_sets(MAX_FRAMES_IN_FLIGHT as u32 + 2)
+                    .pool_sizes(&pool_sizes),
+                None,
+            ),
+            "vkCreateDescriptorPool (yuv)",
+        );
+
+        YuvPipeline {
+            sampler,
+            set_layout,
+            pipeline_layout,
+            pipeline,
+            descriptor_pool,
         }
     }
 }
@@ -852,11 +1320,22 @@ impl Drop for StagingRenderer {
 
         let inner = self.inner.take();
         unsafe {
+            let pool = self.descriptor_pool(&inner);
             for frame in &inner.frames {
-                self.destroy_frame(inner.ycbcr.as_ref(), frame);
+                self.destroy_frame(pool, frame);
             }
+            #[cfg(target_os = "android")]
             if let Some(ycbcr) = &inner.ycbcr {
                 self.destroy_ycbcr(ycbcr);
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                let yuv = &self.yuv;
+                self.device.destroy_descriptor_pool(yuv.descriptor_pool, None);
+                self.device.destroy_pipeline(yuv.pipeline, None);
+                self.device.destroy_pipeline_layout(yuv.pipeline_layout, None);
+                self.device.destroy_descriptor_set_layout(yuv.set_layout, None);
+                self.device.destroy_sampler(yuv.sampler, None);
             }
             for framebuffer in &self.framebuffers {
                 self.device.destroy_framebuffer(*framebuffer, None);
@@ -883,6 +1362,7 @@ fn color_range() -> vk::ImageSubresourceRange {
         .layer_count(1)
 }
 
+#[cfg(target_os = "android")]
 fn chroma_filter(linear: bool) -> vk::Filter {
     if linear {
         vk::Filter::LINEAR

@@ -5,3 +5,4 @@ set -e
 GLSLC=${GLSLC:-glslc}
 $GLSLC --target-env=vulkan1.0 -O -o staging_vertex.spv staging_vertex.vert
 $GLSLC --target-env=vulkan1.0 -O -o staging_fragment.spv staging_fragment.frag
+$GLSLC --target-env=vulkan1.0 -O -o staging_fragment_yuv.spv staging_fragment_yuv.frag

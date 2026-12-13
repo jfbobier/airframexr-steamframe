@@ -24,6 +24,13 @@ export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=--target=aa
 export PKG_CONFIG_ALLOW_CROSS=1
 export PKG_CONFIG_SYSROOT_DIR="$S"
 export PKG_CONFIG_LIBDIR="$S/usr/lib/aarch64-linux-gnu/pkgconfig:$S/usr/share/pkgconfig"
-# v4l2r generates its V4L2 bindings with bindgen from this videodev2.h
-export V4L2R_VIDEODEV2_H_PATH="${V4L2R_VIDEODEV2_H_PATH:-$S/usr/include/linux}"
-export BINDGEN_EXTRA_CLANG_ARGS_aarch64_unknown_linux_gnu="$TRIPLE_FLAGS"
+# v4l2r generates its V4L2 bindings with bindgen. The SDK's kernel headers (5.10) are older than what
+# v4l2r uses, so the cross toolchain's kernel headers come first (Arch:
+# aarch64-linux-gnu-linux-api-headers, Debian/Ubuntu: linux-libc-dev-arm64-cross).
+UAPI="${STEAM_FRAME_UAPI_HEADERS:-/usr/aarch64-linux-gnu/include}"
+if [ ! -f "$UAPI/linux/videodev2.h" ]; then
+    echo "No arm64 kernel headers at $UAPI (set STEAM_FRAME_UAPI_HEADERS)" >&2
+    return 1 2>/dev/null || exit 1
+fi
+export V4L2R_VIDEODEV2_H_PATH="$UAPI"
+export BINDGEN_EXTRA_CLANG_ARGS_aarch64_unknown_linux_gnu="--target=aarch64-linux-gnu -I$UAPI --sysroot=$S"

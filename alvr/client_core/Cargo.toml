@@ -34,3 +34,9 @@ ndk-context = "0.1"
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 env_logger = "0.11"
+
+# Steam Frame: the V4L2 hardware decoder (v4l2r: ChromeOS's V4L2 bindings, MIT)
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+nix = { version = "0.31", features = ["poll"] }
+v4l2r = "0.0.9"

@@ -51,6 +51,7 @@ pub enum Platform {
     Lynx,
     AndroidUnknown,
     AppleHeadset,
+    SteamFrame,
     WindowsPc,
     LinuxPc,
     Macos,
@@ -120,6 +121,7 @@ impl Display for Platform {
             Platform::Lynx => "Lynx Headset",
             Platform::AndroidUnknown => "Android (unknown)",
             Platform::AppleHeadset => "Apple Headset",
+            Platform::SteamFrame => "Steam Frame",
             Platform::WindowsPc => "Windows PC",
             Platform::LinuxPc => "Linux PC",
             Platform::Macos => "macOS",
@@ -178,7 +180,16 @@ pub fn platform() -> Platform {
     {
         Platform::WindowsPc
     }
-    #[cfg(target_os = "linux")]
+    // The only arm64 Linux build is the Steam Frame client (SteamOS on the headset). The device
+    // tree model is logged so a tester's log tells what the headset really reports.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        let model = std::fs::read_to_string("/proc/device-tree/model").unwrap_or_default();
+        alvr_common::info!("device tree model: {}", model.trim_end_matches('\0').trim());
+
+        Platform::SteamFrame
+    }
+    #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
     {
         Platform::LinuxPc
     }
