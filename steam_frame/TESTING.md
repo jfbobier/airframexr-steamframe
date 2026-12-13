@@ -33,7 +33,8 @@ under emulation on a PC; nothing past that has been tried. Your report decides w
 - Do the controllers work, and do they look where your hands are?
 - Sound from the PC, and your microphone on the PC?
 
-Please attach these files, even when everything works:
+Open an issue at <https://github.com/jfbobier/airframexr-steamframe/issues>, one per test session, and attach these files, even
+when everything works:
 
 - `~/.local/state/airframexr/steamframe.log` (this run) and `steamframe.previous.log` (the run before),
   on the Frame;
