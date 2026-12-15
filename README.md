@@ -10,9 +10,9 @@
 **The Steam Frame client for [AirFrameXR](https://github.com/jfbobier/AirFrameXR): wireless PC VR for NVIDIA cards, without
 SteamVR on the PC.**
 
-**Version 0.1.0 · alpha · never run on a Steam Frame.** The client is built for the headset and its start was checked under
+**Version 0.1.1 · alpha · never run on a Steam Frame.** The client is built for the headset and its start was checked under
 emulation on a PC. Nothing past that has been tried: no headset, no stream, no picture. Testers with a Frame are what this needs
-now: see [`steam_frame/TESTING.md`](steam_frame/TESTING.md).
+now (0.1.1 adds experimental AV1 10-bit, off by default: see the TESTING.md section): see [`steam_frame/TESTING.md`](steam_frame/TESTING.md).
 
 ## What it is
 
