@@ -80,6 +80,20 @@ fn codec_fourcc(codec: CodecType) -> PixelFormat {
     }
 }
 
+/// Whether the V4L2 decoder accepts `codec` on its bitstream queue. Run once at start to build the
+/// capabilities we announce: the driver is the source of truth, never the headset model (Valve's
+/// Iris fork exposed no AV1 before SteamOS 0.5.10). Says nothing about the bit depth: that is only
+/// known when a stream's source change event arrives.
+pub fn decoder_offers(codec: CodecType) -> bool {
+    match Device::open() {
+        Ok(device) => device.log_formats(device.output).contains(&codec_fourcc(codec)),
+        Err(e) => {
+            warn!("V4L2 decoder probe: {e:#}");
+            false
+        }
+    }
+}
+
 fn timeval_of(timestamp: Duration) -> bindings::timeval {
     bindings::timeval {
         tv_sec: timestamp.as_secs() as _,
@@ -365,6 +379,12 @@ impl<F: Fn(Result<Duration>) + Send + Sync + 'static> DecoderThread<F> {
         let ten_bit = [P010, QC10C, PixelFormat::from_fourcc(b"T010")]
             .contains(&decoded.pixelformat);
         let wanted = if ten_bit { P010 } else { NV12 };
+        info!(
+            "Decoder codec {:?}: stream is {}-bit (driver picked {})",
+            self.config.codec,
+            if ten_bit { 10 } else { 8 },
+            decoded.pixelformat
+        );
         if !offered.contains(&wanted) {
             bail!(
                 "The decoder offers no linear {wanted} output for this stream (offered: {offered:?}). \

@@ -55,5 +55,14 @@ These are the open questions; the client writes the answers to its log by itself
 | Where SteamVR's OpenXR loader is | `OpenXR loader: ...` |
 | Whether the Frame's own controller profile is used | `Steam Frame controller bindings suggested` or `... refused`, then `Interaction profile /user/hand/left: ...` |
 
+## Experimental: AV1 (10-bit)
+
+Off by default (the client announces HEVC only). To try AV1, start the client with
+`AIRFRAMEXR_FRAME_AV1=1`. It then announces AV1 only if the V4L2 decoder lists `AV01` (SteamOS 0.5.10
+or newer; older builds do not offer it, the log says `the decoder offers AV1: false`). The streamer
+(AirFrameXR) must be set to AV1 as well. In the log, look for `Decoder codec AV1: stream is 10-bit`,
+then `Decoder output set ... P010`. If the decoder only offers compressed `Q10C`, the client stops
+with an explicit message: please send that log.
+
 If the client cannot find SteamVR's OpenXR loader, set its path in `AIRFRAMEXR_OPENXR_LOADER`; if the
 decoder is not `/dev/video-dec0`, set `AIRFRAMEXR_V4L2_DECODER`.

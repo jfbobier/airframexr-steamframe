@@ -256,13 +256,29 @@ pub fn entry_point() {
                 .unwrap();
         }
 
+        // Steam Frame AV1 (experimental, untested on a headset): only when the tester asks for it
+        // (AIRFRAMEXR_FRAME_AV1=1) AND the V4L2 decoder lists AV01 (SteamOS 0.5.10+). Whether it
+        // decodes 10-bit is learnt at the first key frame (see the "Decoder codec" log line).
+        #[cfg(target_os = "linux")]
+        let frame_av1 = platform == Platform::SteamFrame
+            && std::env::var("AIRFRAMEXR_FRAME_AV1").is_ok_and(|v| v == "1")
+            && {
+                let offered = alvr_client_core::video_decoder::hardware_decoder_offers(
+                    alvr_session::CodecType::AV1,
+                );
+                info!("Steam Frame AV1 requested; the decoder offers AV1: {offered}");
+                offered
+            };
+        #[cfg(not(target_os = "linux"))]
+        let frame_av1 = false;
+
         let capabilities = ClientCapabilities {
             default_view_resolution,
             refresh_rates,
             foveated_encoding: platform != Platform::Unknown,
             encoder_high_profile: platform != Platform::Unknown,
             encoder_10_bits: platform != Platform::Unknown,
-            encoder_av1: matches!(platform, Platform::Quest3 | Platform::Quest3S),
+            encoder_av1: frame_av1 || matches!(platform, Platform::Quest3 | Platform::Quest3S),
             prefer_10bit: false,
             prefer_full_range: true,
             preferred_encoding_gamma: 1.0,

@@ -17,6 +17,12 @@ pub struct VideoDecoderConfig {
     pub config_buffer: Vec<u8>,
 }
 
+/// Steam Frame only: does the hardware decoder list `codec` (checked on the device, not assumed).
+#[cfg(target_os = "linux")]
+pub fn hardware_decoder_offers(codec: CodecType) -> bool {
+    linux::decoder_offers(codec)
+}
+
 pub struct VideoDecoderSink {
     #[cfg(target_os = "android")]
     inner: android::VideoDecoderSink,
